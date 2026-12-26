@@ -44,7 +44,7 @@ holds_installed_kernel() {
   local uki=$1 installed held='' section
   installed=$(pacman -Qlq linux-aurora 2>/dev/null |
     sed -n 's|^/*usr/lib/modules/\([^/]*\)/pkgbase$|\1|p') || true
-  section=$(mktemp)
+  section=$(mktemp) || return 0
   if objcopy -O binary --only-section=.uname "$uki" "$section" 2>/dev/null; then
     held=$(tr -d '\0\n' <"$section")
   fi

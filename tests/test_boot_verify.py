@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 BOOT = ROOT / 'overlay/usr/lib/omarchy-aurora/boot'
@@ -104,6 +105,12 @@ class BootUpdateVerifyTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f'still holds kernel {old}, but {new} is installed', result.stderr)
         self.assertIn('sudo limine-update', result.stderr)
+
+    @unittest.skipUnless(shutil.which('objcopy'), 'needs objcopy')
+    def test_no_room_for_a_temporary_file_does_not_fail_the_update(self):
+        with patch.dict(os.environ, TMPDIR='/nonexistent'):
+            result = self.run_verify('boot.bin', installed='7.3.0-1-100-ARCH', held='7.3.0-1-100-ARCH')
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     @unittest.skipUnless(shutil.which('objcopy'), 'needs objcopy')
     def test_the_installed_kernel_or_an_unknown_release_passes(self):
