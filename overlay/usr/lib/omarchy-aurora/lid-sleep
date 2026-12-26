@@ -21,6 +21,9 @@
 #
 # The sleep goes through systemctl, so logind's inhibitors and Omarchy's
 # lock-before-sleep path (omarchy-sleep-lock.service) apply as for any suspend.
+#
+# When the kernel refuses that sleep, the lid gives no new event, so the watcher
+# waits and asks again, a few times at most. On battery logind does so by itself.
 set -uo pipefail
 
 action=""
@@ -34,6 +37,12 @@ deadline=0
 # Set while an inhibitor held off a sleep that was otherwise due. Its release
 # starts a new wait, as logind rechecks a closed lid once an inhibitor goes.
 held_off=0
+# The kernel's count of failed sleeps when this watcher asked for one, empty
+# when it has none outstanding, and how many it was refused since the lid shut.
+asked_at=""
+refused=0
+max_refused=4
+failed_sleeps="${OMARCHY_SUSPEND_STATS_PATH:-/sys/power/suspend_stats}/fail"
 
 say() { printf 'omarchy-aurora lid-sleep: %s\n' "$*" >&2; }
 
@@ -110,13 +119,30 @@ lid_closed() {
     return
   fi
   closed=1
+  refused=0
   arm
 }
 
 lid_opened() {
   closed=0
   held_off=0
+  asked_at=""
   stop_waiting "the lid opened"
+}
+
+# A sleep has ended. Only one that this watcher asked for and that the kernel
+# counts as failed is tried again: a machine that slept and was woken stays up.
+sleep_ended() {
+  local before=$asked_at now
+  asked_at=""
+  [[ -n $before ]] && (( closed )) || return 0
+  read -r now 2>/dev/null <"$failed_sleeps" && (( now > before )) || return 0
+  if (( ++refused >= max_refused )); then
+    say "the kernel refused to sleep $refused times; staying awake"
+    return 0
+  fi
+  say "the kernel refused to sleep; trying again if the lid stays closed"
+  arm
 }
 
 # The loop checks a new wait at once.
@@ -169,7 +195,11 @@ sleep_now() {
     return
   fi
   say "the lid stayed closed on power with no display attached; running systemctl $action"
-  systemctl --no-ask-password "$action" || say "systemctl $action failed"
+  read -r asked_at 2>/dev/null <"$failed_sleeps" || asked_at=""
+  if ! systemctl --no-ask-password "$action"; then
+    asked_at=""
+    say "systemctl $action failed"
+  fi
 }
 
 exec {events}< <(exec env LC_ALL=C gdbus monitor --system --dest org.freedesktop.login1 \
@@ -213,6 +243,9 @@ while true; do
     *".PrepareForSleep (true,"*)
       stop_waiting "the machine is going to sleep anyway"
       held_off=0
+      ;;
+    *".PrepareForSleep (false,"*)
+      sleep_ended
       ;;
   esac
 

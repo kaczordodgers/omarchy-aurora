@@ -15,6 +15,7 @@ M5_SLEEP_POLICY_DROPIN = ROOT / 'overlay/usr/lib/systemd/system/aurora-m5-sleep-
 LID = "/org/freedesktop/login1: org.freedesktop.DBus.Properties.PropertiesChanged ('org.freedesktop.login1.Manager', {{'LidClosed': <{}>}}, @as [])"
 INHIBITED = "/org/freedesktop/login1: org.freedesktop.DBus.Properties.PropertiesChanged ('org.freedesktop.login1.Manager', {'BlockInhibited': <''>}, @as [])"
 SLEEPING = '/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (true,)'
+WOKEN = '/org/freedesktop/login1: org.freedesktop.login1.Manager.PrepareForSleep (false,)'
 SLEPT = 'systemctl --no-ask-password'
 
 # logind, the desktop and systemctl as files the scenario sets. A file of
@@ -71,6 +72,9 @@ fi
 [[ -e $LID_SLEEP_STATE/sleep-disabled ]]
 ''',
     'systemctl': '''#!/bin/bash
+if [[ -e $LID_SLEEP_STATE/kernel-refuses ]]; then
+  echo $(($(<"$LID_SLEEP_STATE/fail") + 1)) >"$LID_SLEEP_STATE/fail"
+fi
 echo "systemctl $*" >>"$LID_SLEEP_STATE/calls"
 ''',
     # A compositor stalled by the lid close, as Hyprland can be while it
@@ -104,6 +108,7 @@ class LidSleep(unittest.TestCase):
         self.inhibitors(DELAY_LOCK)
         self.displays('disconnected')
         (self.state / 'lid').write_text('open\n')
+        (self.state / 'fail').write_text('2\n')
 
     def logind(self, **properties):
         for name, value in properties.items():
@@ -133,7 +138,8 @@ class LidSleep(unittest.TestCase):
         log = self.state / 'log'
         calls = self.state / 'calls'
         seen = lambda: log.read_text() + (calls.read_text() if calls.exists() else '')
-        env = dict(os.environ, PATH=f'{self.bin}:{os.environ["PATH"]}', LID_SLEEP_STATE=str(self.state))
+        env = dict(os.environ, PATH=f'{self.bin}:{os.environ["PATH"]}', LID_SLEEP_STATE=str(self.state),
+                   OMARCHY_SUSPEND_STATS_PATH=str(self.state))
         with open(log, 'w') as stderr:
             process = subprocess.Popen([str(WATCHER)], env=env, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.DEVNULL, stderr=stderr, start_new_session=True)
@@ -246,6 +252,33 @@ class LidSleep(unittest.TestCase):
     def test_a_sleep_started_elsewhere_ends_the_wait(self):
         self.run_watcher(f'close; sleep 0.2; echo "{SLEEPING}"', 'going to sleep anyway', linger=1.2)
         self.assert_awake('going to sleep anyway')
+
+    def sleep_ends(self, number):
+        """Events: logind's signals around the watcher's sleep `number`."""
+        return (f'until [[ $(grep -c ^systemctl "$LID_SLEEP_STATE/calls" 2>/dev/null) == {number} ]]; '
+                f'do sleep 0.02; done; echo "{SLEEPING}"; echo "{WOKEN}"; ')
+
+    def test_a_sleep_the_kernel_refuses_is_tried_again(self):
+        (self.state / 'kernel-refuses').touch()
+        self.run_watcher(f'close; {self.sleep_ends(1)} rm "$LID_SLEEP_STATE/kernel-refuses"; {self.sleep_ends(2)}',
+                         f'{SLEPT} suspend\n{SLEPT} suspend\n', linger=1.2)
+        self.assertEqual(self.calls, [f'{SLEPT} suspend'] * 2, self.log)
+
+    def test_a_kernel_that_keeps_refusing_is_left_alone_after_four_tries(self):
+        self.logind(HoldoffTimeoutUSec='t 100000')
+        (self.state / 'kernel-refuses').touch()
+        self.run_watcher('close; ' + ''.join(map(self.sleep_ends, range(1, 5))), 'refused to sleep 4 times', linger=1.2)
+        self.assertEqual(self.calls, [f'{SLEPT} suspend'] * 4, self.log)
+
+    def test_a_machine_that_slept_and_was_woken_stays_awake(self):
+        self.run_watcher(f'close; {self.sleep_ends(1)}', SLEPT, linger=1.5)
+        self.assert_slept()
+
+    def test_a_display_that_appears_after_a_refused_sleep_keeps_it_awake(self):
+        (self.state / 'kernel-refuses').touch()
+        self.run_watcher(f'close; {self.sleep_ends(1).replace("echo", "echo connected >$LID_SLEEP_STATE/displays; echo", 1)}',
+                         'an external display is connected; staying awake', linger=1.2)
+        self.assert_slept()
 
     def test_the_usb_c_clamshell_inhibitor_holds_it_off_until_released(self):
         # omarchy-system-lid-inhibit's lock, still held for a display that has
