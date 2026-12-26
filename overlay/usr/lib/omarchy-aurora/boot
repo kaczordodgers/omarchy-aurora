@@ -37,6 +37,23 @@ stage2_target() {
   fi
   printf '%s\n' "$esp/m1n1/boot.bin"
 }
+# The start file (UKI) can be whole and still hold the replaced kernel: when it
+# cannot be rebuilt or does not fit on the ESP, the old one stays and pacman goes
+# on. A release that cannot be read is not judged here.
+holds_installed_kernel() {
+  local uki=$1 installed held='' section
+  installed=$(pacman -Qlq linux-aurora 2>/dev/null |
+    sed -n 's|^/*usr/lib/modules/\([^/]*\)/pkgbase$|\1|p') || true
+  section=$(mktemp)
+  if objcopy -O binary --only-section=.uname "$uki" "$section" 2>/dev/null; then
+    held=$(tr -d '\0\n' <"$section")
+  fi
+  rm -f "$section"
+  [[ -n $installed && -n $held && $held != "$installed" ]] || return 0
+  echo "$uki still holds kernel $held, but $installed is installed: this Mac keeps starting $held." >&2
+  echo "The output of the kernel update says why. Fix that ($esp may be full), then run: sudo limine-update" >&2
+  return 1
+}
 case $operation in
   image-setup)
     # configure-root, inside the target root: Limine, its menu and the UKI.
@@ -75,6 +92,7 @@ case $operation in
       cmp -s "$limine_efi" "$esp/EFI/BOOT/BOOTAA64.EFI"
       grep -Fq 'boot():/EFI/Linux/omarchy_linux-aurora.efi' "$esp/limine.conf"
       grep -Eq '^KERNEL_CMDLINE\[default\]="root=UUID=[^ ]+ rw rootflags=subvol=root' "$limine_default"
+      holds_installed_kernel "$esp/EFI/Linux/omarchy_linux-aurora.efi"
     elif [[ -e $grub_cfg ]]; then
       grep -Fq 'rootflags=subvol=root' "$grub_cfg"
     fi

@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -12,7 +13,8 @@ LEGACY_COMPAT = b'apple,j314s\0apple,t6000\0apple,arm-platform\0'
 
 
 class BootUpdateVerifyTests(unittest.TestCase):
-    def run_verify(self, m1n1_file, *, compatible=LEGACY_COMPAT, monitor_free=True):
+    def run_verify(self, m1n1_file, *, compatible=LEGACY_COMPAT, monitor_free=True,
+                   installed=None, held=None):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             fake_bin = base / 'bin'
@@ -28,6 +30,16 @@ class BootUpdateVerifyTests(unittest.TestCase):
             limine_efi.write_bytes(b'LIMINE')
             (esp / 'EFI/BOOT/BOOTAA64.EFI').write_bytes(b'LIMINE')
             (esp / 'EFI/Linux/omarchy_linux-aurora.efi').write_bytes(b'UKI')
+            if held:
+                (base / 'uname').write_bytes(held.encode())
+                subprocess.run(['objcopy', '--add-section', f'.uname={base / "uname"}',
+                                '--set-section-flags', '.uname=alloc,readonly,data', shutil.which('true'),
+                                str(esp / 'EFI/Linux/omarchy_linux-aurora.efi')], check=True)
+            fake_pacman = fake_bin / 'pacman'
+            fake_pacman.write_text('#!/bin/sh\n[ "$*" = "-Qlq linux-aurora" ] || exit 2\n' + (
+                f'echo /usr/lib/modules/{installed}/\necho /usr/lib/modules/{installed}/pkgbase\n'
+                if installed else 'exit 1\n'))
+            fake_pacman.chmod(0o755)
             (esp / 'limine.conf').write_text('  path: boot():/EFI/Linux/omarchy_linux-aurora.efi\n')
             if isinstance(m1n1_file, dict):
                 for fname, data in m1n1_file.items():
@@ -84,6 +96,22 @@ class BootUpdateVerifyTests(unittest.TestCase):
     def test_fails_when_neither_m1n1_stage2_exists(self):
         self.assertNotEqual(self.run_verify(None, compatible=CTXR_COMPAT, monitor_free=True).returncode, 0)
         self.assertNotEqual(self.run_verify(None, compatible=LEGACY_COMPAT, monitor_free=True).returncode, 0)
+
+    @unittest.skipUnless(shutil.which('objcopy'), 'needs objcopy')
+    def test_a_start_file_that_still_holds_the_replaced_kernel_fails(self):
+        old, new = '7.3.0-1-99-ARCH', '7.3.0-1-100-ARCH'
+        result = self.run_verify('boot.bin', installed=new, held=old)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f'still holds kernel {old}, but {new} is installed', result.stderr)
+        self.assertIn('sudo limine-update', result.stderr)
+
+    @unittest.skipUnless(shutil.which('objcopy'), 'needs objcopy')
+    def test_the_installed_kernel_or_an_unknown_release_passes(self):
+        for installed, held in (('7.3.0-1-100-ARCH', '7.3.0-1-100-ARCH'), (None, '7.3.0-1-99-ARCH'),
+                                ('7.3.0-1-100-ARCH', None)):
+            with self.subTest(installed=installed, held=held):
+                result = self.run_verify('boot.bin', installed=installed, held=held)
+                self.assertEqual((result.returncode, result.stderr), (0, ''))
 
 
 if __name__ == '__main__':
