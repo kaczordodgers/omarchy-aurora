@@ -1,0 +1,18 @@
+[Unit]
+Description=Sleep when a Mac's lid closes on power at the login screen
+Documentation=file:///usr/lib/omarchy-aurora/lid-sleep
+# The login screen runs as greetd's own user, whose session never reaches
+# graphical-session.target, so omarchy-aurora-lid-sleep.service doesn't start
+# there. This one starts with that user's systemd, which ends after the login.
+ConditionUser=greeter
+After=dbus.socket
+Requires=dbus.socket
+
+[Service]
+Type=simple
+# Apple Silicon laptops only, as omarchy-aurora-lid-sleep.service.
+ExecCondition=/usr/bin/omarchy-hw-aarch64-apple
+ExecCondition=/usr/bin/omarchy-hw-laptop
+ExecStart=/usr/lib/omarchy-aurora/lid-sleep
+Restart=on-failure
+RestartSec=2

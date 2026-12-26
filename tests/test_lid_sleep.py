@@ -303,6 +303,20 @@ class LidSleep(unittest.TestCase):
         self.assertIn('ExecCondition=/usr/bin/omarchy-hw-laptop\n', unit)
         self.assertIn(f'ExecStart=/{WATCHER.relative_to(ROOT / "overlay")}\n', unit)
 
+    def test_the_login_screen_starts_the_watcher_too(self):
+        # greetd's user has no graphical-session.target and no OMARCHY_PATH.
+        greeter = UNIT.with_name('omarchy-aurora-lid-sleep-greeter.service')
+        wants = UNIT.parent / 'default.target.wants' / greeter.name
+        self.assertTrue(wants.is_symlink())
+        self.assertEqual(wants.resolve(), greeter.resolve())
+        settings = [line for line in greeter.read_text().splitlines() if not line.startswith('#')]
+        self.assertIn('ConditionUser=greeter', settings)
+        self.assertNotIn('graphical-session.target', '\n'.join(settings))
+        self.assertNotIn('OMARCHY_PATH', '\n'.join(settings))
+        for name in ('ExecCondition', 'ExecStart'):
+            self.assertEqual([line for line in settings if line.startswith(name)],
+                             [line for line in UNIT.read_text().splitlines() if line.startswith(name)])
+
     def test_m5_sleep_policy_dropin_defers_lid_policy_to_omarchy(self):
         self.assertTrue(M5_SLEEP_POLICY_DROPIN.is_file())
         lines = [line.strip() for line in M5_SLEEP_POLICY_DROPIN.read_text().splitlines()
