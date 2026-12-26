@@ -17,7 +17,13 @@ mountpoint -q "$esp" || fail "the ESP is not mounted at $esp"
 cmp -s "$limine_efi" "$target" && exit 0
 mkdir -p "$esp/EFI/BOOT" &&
   install -m600 "$limine_efi" "$target.new" &&
-  sync -f "$target.new" || { rm -f "$target.new"; fail "cannot stage Limine on $esp"; }
+  sync "$target.new" || { rm -f "$target.new"; fail "cannot stage Limine on $esp"; }
+# On FAT the rename frees the old loader's clusters, and the slot's own entry is
+# written separately. Hold the old file open, so that its clusters stay taken
+# until the entry is on the disk, and sync the directory before the file.
+if [[ -f $target ]]; then
+  exec {held}<"$target" || { rm -f "$target.new"; fail "cannot open $target"; }
+fi
 mv -f "$target.new" "$target" || { rm -f "$target.new"; fail "cannot write $target"; }
-sync -f "$target" || true
+sync "${target%/*}" && sync "$target" || fail "cannot sync $target"
 echo "Limine deployed to $target"

@@ -555,5 +555,59 @@ class LimineCarryCommandLine(unittest.TestCase):
         self.assertNotIn('quiet', line)
 
 
+DEPLOY = ROOT / 'overlay/usr/lib/omarchy-aurora/limine-deploy'
+
+
+class LimineDeploy(unittest.TestCase):
+    # Stands in for sync and mv: logs the arguments, and whether the script
+    # still holds the replaced loader open.
+    STUB = """#!/bin/bash
+name=${0##*/} held=no
+for fd in /proc/$PPID/fd/*; do [[ $(stat -Lc %i "$fd" 2>/dev/null) != "$OLD_INODE" ]] || held=yes; done
+echo "$name ${*//"$SLOT_DIR"/BOOT} held=$held" >>"$LOG"
+[[ "$name ${*: -1}" != "$FAIL" ]] || exit 1
+[[ $name != mv ]] || exec "$REAL_MV" "$@"
+"""
+
+    def deploy(self, old='old', fail=''):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            slot = base / 'esp/EFI/BOOT/BOOTAA64.EFI'
+            slot.parent.mkdir(parents=True)
+            if old is not None:
+                slot.write_text(old)
+            (base / 'limine.efi').write_text('new')
+            (base / 'log').touch()
+            (base / 'bin').mkdir()
+            for name, text in {'sync': self.STUB, 'mv': self.STUB, 'mountpoint': '#!/bin/sh\nexit 0\n'}.items():
+                (base / 'bin' / name).write_text(text)
+                (base / 'bin' / name).chmod(0o755)
+            result = subprocess.run(['bash', str(DEPLOY)], capture_output=True, text=True, env=dict(
+                os.environ, PATH=f'{base}/bin:{os.environ["PATH"]}', LOG=str(base / 'log'), SLOT_DIR=str(slot.parent),
+                OLD_INODE=str(slot.stat().st_ino) if old is not None else 'none', REAL_MV=shutil.which('mv'),
+                FAIL=fail.replace('BOOT/', f'{slot.parent}/') if '/' in fail else fail.replace('BOOT', str(slot.parent)),
+                OMARCHY_AURORA_ESP=str(base / 'esp'), OMARCHY_AURORA_LIMINE_EFI=str(base / 'limine.efi')))
+            return (result.returncode, slot.read_text() if slot.exists() else None,
+                    sorted(path.name for path in slot.parent.iterdir()), (base / 'log').read_text().splitlines())
+
+    def test_the_old_loader_is_held_until_the_new_entry_is_synced(self):
+        self.assertEqual(self.deploy(), (0, 'new', ['BOOTAA64.EFI'], [
+            'sync BOOT/BOOTAA64.EFI.new held=no',
+            'mv -f BOOT/BOOTAA64.EFI.new BOOT/BOOTAA64.EFI held=yes',
+            'sync BOOT held=yes',
+            'sync BOOT/BOOTAA64.EFI held=yes']))
+
+    def test_an_empty_slot_is_filled(self):
+        self.assertEqual(self.deploy(old=None)[:3], (0, 'new', ['BOOTAA64.EFI']))
+
+    def test_the_installed_loader_is_not_written_again(self):
+        self.assertEqual(self.deploy(old='new'), (0, 'new', ['BOOTAA64.EFI'], []))
+
+    def test_a_failed_sync_is_reported(self):
+        self.assertEqual(self.deploy(fail='sync BOOT/BOOTAA64.EFI.new')[:3], (1, 'old', ['BOOTAA64.EFI']))
+        self.assertEqual(self.deploy(fail='sync BOOT')[:3], (1, 'new', ['BOOTAA64.EFI']))
+        self.assertEqual(self.deploy(fail='sync BOOT/BOOTAA64.EFI')[:3], (1, 'new', ['BOOTAA64.EFI']))
+
+
 if __name__ == '__main__':
     unittest.main()
