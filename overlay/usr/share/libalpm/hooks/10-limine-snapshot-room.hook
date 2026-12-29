@@ -11,5 +11,5 @@ Target = linux-aurora
 [Action]
 Description = Checking the room for the new kernel's start file...
 When = PreTransaction
-Exec = /usr/lib/omarchy-aurora/previous-kernel room
+Exec = /usr/lib/omarchy-aurora/previous-kernel check
 AbortOnFail

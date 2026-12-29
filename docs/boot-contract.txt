@@ -23,4 +23,4 @@ limine-snapper-sync copies the start file into ESP:/<machine-id>/limine_history
 for every snapshot in the menu, up to LIMIT_USAGE_PERCENT of the ESP, and removes
 it with the entry. If those files leave no room for a new kernel's start file,
 the update stops before it changes anything and says how to make room
-(previous-kernel room, 10-limine-snapshot-room.hook). It never removes them itself.
+(previous-kernel check, 10-limine-snapshot-room.hook). It never removes them itself.

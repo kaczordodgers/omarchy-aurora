@@ -62,9 +62,9 @@ class PreviousKernel(unittest.TestCase):
         (history / 'snapshots.json').write_text('{}')
         return history
 
-    def room(self, status, running=OLD):
+    def check(self, status, running=OLD):
         before = sorted(path for path in self.base.rglob('*'))
-        out = self.run_script('room', running, status=status)
+        out = self.run_script('check', running, status=status)
         self.assertEqual(sorted(path for path in self.base.rglob('*')), before)
         return out
 
@@ -140,6 +140,59 @@ class PreviousKernel(unittest.TestCase):
         self.assertEqual(self.previous.read_bytes(), before)
         self.assertEqual(sorted(path.name for path in self.modules.iterdir()), [OLD, '7.4.1-1-1-ARCH'])
 
+    def second_update_without_restart(self, free, written=True, between=None):
+        newest = '7.4.1-1-1-ARCH'
+        self.update()
+        self.free(free)
+        out = self.run_script('keep', OLD)
+        shutil.rmtree(self.modules / NEW)
+        self.install(newest)
+        if between:
+            between()
+        out += self.run_script('room', OLD)
+        seen = self.uki.exists()
+        if written:
+            self.write_uki(newest)
+        return newest, seen, out + self.run_script('restore', OLD)
+
+    def test_a_second_update_without_a_restart_makes_room(self):
+        before = self.uki.read_bytes()
+        newest, seen, out = self.second_update_without_restart(10 ** 6)
+        self.assertFalse(seen)
+        self.assertIn(f'removing the start file of {NEW}', out)
+        self.assertIn(newest.encode(), self.uki.read_bytes())
+        self.assertEqual(self.previous.read_bytes(), before)
+        self.assertEqual(self.entries(), ['//linux-aurora', '//linux-aurora-previous'])
+        self.assertEqual(sorted(path.name for path in self.modules.iterdir()), [OLD, newest])
+
+    def test_room_changes_nothing_with_enough_space(self):
+        self.assertTrue(self.second_update_without_restart(10 ** 9)[1])
+
+    def test_room_keeps_a_start_file_that_still_has_its_modules(self):
+        self.assertTrue(self.second_update_without_restart(0, between=lambda: self.install(NEW))[1])
+
+    def test_room_needs_a_complete_kept_kernel(self):
+        self.assertTrue(self.second_update_without_restart(
+            0, between=lambda: (self.modules / OLD / 'modules.dep').unlink())[1])
+
+    def test_room_needs_the_kept_entry(self):
+        self.assertTrue(self.second_update_without_restart(0, between=self.previous.unlink)[1])
+
+    def test_room_never_removes_the_running_kernels_start_file(self):
+        self.run_script('keep')
+        shutil.rmtree(self.modules / OLD)
+        self.install(NEW)
+        self.write_uki(OLD, self.previous)
+        self.free(0)
+        self.assertEqual(self.run_script('room'), '')
+        self.assertTrue(self.uki.exists())
+
+    def test_a_failed_second_update_says_what_still_starts(self):
+        out = self.second_update_without_restart(0, written=False)[2]
+        self.assertIn('choose linux-aurora-previous in the boot menu', out)
+        self.assertTrue(self.previous.exists())
+        self.assertTrue((self.modules / OLD / 'modules.dep').exists())
+
     def test_reinstalling_the_same_release_changes_nothing(self):
         self.run_script('keep')
         self.run_script('restore')
@@ -181,12 +234,12 @@ class PreviousKernel(unittest.TestCase):
     def test_snapshot_files_that_leave_no_room_stop_the_update(self):
         self.snapshot('1', '2')
         self.free(self.uki.stat().st_size + MARGIN)
-        out = self.room(1)
+        out = self.check(1)
         self.assertIn('nothing was changed', out)
         self.assertIn('in /etc/limine-snapper-sync.conf', out)
         self.assertIn('limine-snapper-remove', out)
         self.free(self.uki.stat().st_size + MARGIN + 1)
-        self.assertEqual(self.room(0), '')
+        self.assertEqual(self.check(0), '')
 
     def test_the_advised_limit_leaves_the_room_and_names_the_file_that_sets_it(self):
         self.snapshot('1')
@@ -194,60 +247,73 @@ class PreviousKernel(unittest.TestCase):
         need = self.uki.stat().st_size + MARGIN + 1
         short = need - 1
         self.free(short, total=need * 4)
-        self.assertIn(f'LIMIT_USAGE_PERCENT=75 in {self.base / "limine"},', self.room(1))
+        self.assertIn(f'LIMIT_USAGE_PERCENT=75 in {self.base / "limine"},', self.check(1))
         # At 75 % exactly the room that is one byte short would be left.
         self.free(short, total=(need - 1) * 4)
-        self.assertIn('LIMIT_USAGE_PERCENT=74 ', self.room(1))
+        self.assertIn('LIMIT_USAGE_PERCENT=74 ', self.check(1))
         self.free(short, total=need * 100)
-        self.assertIn('LIMIT_USAGE_PERCENT=85 ', self.room(1))
+        self.assertIn('LIMIT_USAGE_PERCENT=85 ', self.check(1))
 
     def test_the_message_says_how_much_is_missing(self):
         self.snapshot('1')
         need = self.uki.stat().st_size + MARGIN + 1
         self.free(need - 1)
-        self.assertIn(' needs 1 byte more free space ', self.room(1))
+        self.assertIn(' needs 1 byte more free space ', self.check(1))
         self.free(need - 1000)
-        self.assertIn(' needs 1000 bytes more free space ', self.room(1))
+        self.assertIn(' needs 1000 bytes more free space ', self.check(1))
 
     def test_no_limit_is_advised_if_the_snapshot_files_are_too_small(self):
         self.snapshot('1')
         self.free(MARGIN)
-        out = self.room(1)
+        out = self.check(1)
         self.assertIn('removing all of them is not enough', out)
         self.assertIn('limine-snapper-remove', out)
         self.assertNotIn('LIMIT_USAGE_PERCENT', out)
         self.free(MARGIN + 1)
-        out = self.room(1)
+        out = self.check(1)
         self.assertIn('LIMIT_USAGE_PERCENT=', out)
         self.assertNotIn('not enough', out)
 
     def test_only_this_systems_snapshot_files_stop_an_update(self):
         self.free(1000)
-        self.assertEqual(self.room(0), '')
+        self.assertEqual(self.check(0), '')
         self.snapshot()
         self.snapshot('1', machine='b' * 32)
-        self.assertEqual(self.room(0), '')
+        self.assertEqual(self.check(0), '')
 
     def test_a_kept_kernel_that_gives_way_counts_as_room(self):
         self.update()
         self.snapshot('1')
         self.free(MARGIN + 1)
-        self.assertEqual(self.room(0, running=NEW), '')
-        # It stays if this Mac runs it, or if there is nothing to put in its place.
-        self.room(1, running=OLD)
-        self.room(1, running='7.5.0-custom')
+        self.assertEqual(self.check(0, running=NEW), '')
+        # It stays if nothing is put in its place.
+        self.off.touch()
+        self.check(1, running=NEW)
+
+    def test_a_start_file_that_never_started_counts_as_room(self):
+        self.update()
+        self.snapshot('1')
+        # Still running OLD: room removes NEW's start file once its modules are gone.
+        self.free(MARGIN + 1)
+        self.assertEqual(self.check(0, running=OLD), '')
+        self.free(MARGIN)
+        self.check(1, running=OLD)
+        # Not without a complete kept kernel to start instead.
+        self.free(MARGIN + 1)
+        (self.modules / OLD / 'modules.dep').unlink()
+        self.check(1, running=OLD)
 
     def test_a_mac_that_starts_grub_is_not_stopped(self):
         self.snapshot('1')
         self.free(1000)
         (self.base / 'gate').unlink()
-        self.assertEqual(self.room(0), '')
+        self.assertEqual(self.check(0), '')
 
     def test_the_room_is_checked_before_anything_is_set_aside(self):
         hook = HOOKS / '10-limine-snapshot-room.hook'
         text = hook.read_text()
         self.assertIn('Operation = Install\nOperation = Upgrade\nType = Package\nTarget = linux-aurora\n', text)
-        self.assertIn('When = PreTransaction\nExec = /usr/lib/omarchy-aurora/previous-kernel room\nAbortOnFail\n', text)
+        self.assertIn('When = PreTransaction\nExec = /usr/lib/omarchy-aurora/previous-kernel check\nAbortOnFail\n', text)
         order = ['10-limine-snapper-lock.hook', hook.name, '10-linux-modules-pre.hook',
                  '10-omarchy-aurora-previous-kernel.hook', '10-omarchy-hyprland-reload-pause.hook']
         self.assertEqual(order, sorted(order))
@@ -386,7 +452,9 @@ class PreviousKernel(unittest.TestCase):
         after = (HOOKS / '95-omarchy-aurora-previous-kernel.hook').read_text()
         self.assertIn('When = PreTransaction\nExec = /usr/lib/omarchy-aurora/previous-kernel keep\n', before)
         self.assertIn('When = PostTransaction\nExec = /usr/lib/omarchy-aurora/previous-kernel restore\n', after)
-        for text in (before, after):
+        between = (HOOKS / '80-omarchy-aurora-previous-kernel.hook').read_text()
+        self.assertIn('When = PostTransaction\nExec = /usr/lib/omarchy-aurora/previous-kernel room\n', between)
+        for text in (before, between, after):
             self.assertIn('Target = usr/lib/modules/*/vmlinuz\n', text)
             self.assertNotIn('AbortOnFail', text)
         self.assertTrue(os.access(SCRIPT, os.X_OK))
