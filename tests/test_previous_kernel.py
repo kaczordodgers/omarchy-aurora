@@ -50,7 +50,7 @@ class PreviousKernel(unittest.TestCase):
 
     def free(self, size, total=10 ** 9):
         path = self.base / 'bin/df'
-        path.write_text(f'#!/bin/bash\n[[ $* == *--output=size* ]] && set {total} || set {size}\n'
+        path.write_text(f'#!/bin/bash\n[[ $* == *--output=size* ]] && set -- {total} || set -- {size}\n'
                         'printf "head\\n%s\\n" "$1"\n')
         path.chmod(0o755)
 
@@ -278,6 +278,47 @@ class PreviousKernel(unittest.TestCase):
         out = self.check(1)
         self.assertIn('LIMIT_USAGE_PERCENT=', out)
         self.assertNotIn('not enough', out)
+
+    def unreadable(self, *paths):
+        """A stat that fails for these files, as if they went away in between."""
+        path = self.base / 'bin/stat'
+        path.write_text('#!/bin/bash\ncase "${@: -1}" in ' + ' | '.join(f'"{p}"' for p in paths) +
+                        f') exit 1 ;; esac\nexec {shutil.which("stat")} "$@"\n')
+        path.chmod(0o755)
+
+    def test_a_file_whose_size_cannot_be_read_still_gives_the_advice(self):
+        self.update()
+        history = self.snapshot('1', '2')
+        first, second = (history / f'omarchy_linux-aurora.efi_sha256_{name}' for name in '12')
+        self.free(MARGIN)
+        for paths in ((first,), (self.previous,)):
+            with self.subTest(paths=paths):
+                self.unreadable(*paths)
+                out = self.check(1, running=NEW if self.previous in paths else OLD)
+                self.assertIn('nothing was changed', out)
+                self.assertIn('limine-snapper-remove', out)
+        # Nothing is known about any snapshot's file, so none is to blame.
+        self.unreadable(first, second)
+        self.assertEqual(self.check(0), '')
+
+    def test_no_limit_is_advised_that_the_tool_would_refuse(self):
+        self.snapshot('1', '2')
+        need = self.uki.stat().st_size + MARGIN + 1
+        for total in ("''", need, need + 1):
+            with self.subTest(total=total):
+                self.free(need - 1, total=total)
+                out = self.check(1)
+                self.assertNotIn('LIMIT_USAGE_PERCENT', out)
+                self.assertIn('Make room, then update again', out)
+                self.assertIn('sudo limine-snapper-remove NUMBER', out)
+
+    def test_a_malformed_machine_id_names_no_folder(self):
+        self.snapshot('1', machine='other')
+        self.free(1000)
+        for text in ('other\n', f'{"a" * 32}/../other\n', '\n'):
+            with self.subTest(text=text):
+                (self.base / 'machine-id').write_text(text)
+                self.assertEqual(self.check(0), '')
 
     def test_only_this_systems_snapshot_files_stop_an_update(self):
         self.free(1000)
