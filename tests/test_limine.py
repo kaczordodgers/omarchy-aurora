@@ -58,6 +58,18 @@ class LimineCommandLine(unittest.TestCase):
             _, text = self.run_cmdline(fstab, '', {}, defaults=own, packaged=packaged)
             self.assertEqual(re.findall('EXCLUDE.*\n', text), [own])
 
+    def test_the_packaged_list_is_taken_along_however_it_is_written(self):
+        fstab = 'UUID=0b6f2c1e-6d2a-4c3e-9f45-5a1b2c3d4e5f / btrfs subvol=root 0 0\n'
+        for packaged, taken in ((' EXCLUDE_SNAPSHOT_ENTRIES = "A*, B" # both', ', A*, B'),
+                                ("EXCLUDE_SNAPSHOT_ENTRIES='A*, B'", ', A*, B'),
+                                ('EXCLUDE_SNAPSHOT_ENTRIES=A* # one', ', A*'),
+                                ('EXCLUDE_SNAPSHOT_ENTRIES= # none', ''),
+                                (r'EXCLUDE_SNAPSHOT_ENTRIES="A\new\\*"', r', A\new\\*')):
+            with self.subTest(packaged=packaged):
+                _, text = self.run_cmdline(fstab, r"GRUB_CMDLINE_LINUX='x=\n'", {}, packaged=packaged + '\n')
+                self.assertIn(f'EXCLUDE_SNAPSHOT_ENTRIES="linux-aurora-previous{taken}"\n', text)
+                self.assertIn('rootflags=subvol=root x=\\n"\n', text)
+
     def test_unknown_root_stops_the_rebuild(self):
         status, text = self.run_cmdline('', '', {})
         self.assertGreaterEqual(status, 100)
