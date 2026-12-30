@@ -12,6 +12,7 @@ HOOKS = ROOT / 'overlay/usr/share/libalpm/hooks'
 CLEANUP_DROPIN = ROOT / 'overlay/usr/lib/systemd/system/linux-modules-cleanup.service.d/omarchy-aurora-previous-kernel.conf'
 INSTALL = ROOT / 'packages/omarchy-aurora/omarchy-aurora.install'
 OLD, NEW = '7.3.0-1-99-ARCH', '7.4.0-1-1-ARCH'
+MARGIN = 4 * 1024 * 1024
 # limine-entry-tool, as far as this script uses it.
 TOOL = '''#!/bin/bash
 echo "$*" >>"$FAKE/log"
@@ -76,6 +77,8 @@ class PreviousKernel(unittest.TestCase):
             OMARCHY_AURORA_ESP=str(self.esp), OMARCHY_AURORA_LIMINE_GATE=str(self.base / 'gate'),
             OMARCHY_AURORA_LIMINE_DEFAULT=str(self.base / 'limine'), OMARCHY_AURORA_KEEP_OFF=str(self.off),
             OMARCHY_AURORA_MODULES=str(self.modules), OMARCHY_AURORA_KEPT=str(self.kept),
+            OMARCHY_AURORA_SNAPPER_CONFIG=str(self.base / 'snapper'),
+            OMARCHY_AURORA_LIMINE_CMDLINE=str(self.base / 'bin/cmdline'),
             OMARCHY_AURORA_ENTRY_TOOL=str(self.base / 'tool'), OMARCHY_AURORA_PACMAN=pacman,
             OMARCHY_AURORA_RUNNING=running, OMARCHY_AURORA_PROC_CMDLINE=str(self.base / 'cmdline')))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -300,33 +303,69 @@ class PreviousKernel(unittest.TestCase):
         self.first_update()
         self.assertEqual(self.entries(), ['//linux-aurora'])
 
-    def test_the_install_script_syncs_the_snapshots_once_and_never_fails(self):
-        script, log = INSTALL.read_text(), self.base / 'log'
-        for path, fake in (('/usr/lib/omarchy-aurora/previous-kernel', 'previous-kernel'),
-                           ('/var/lib/omarchy/limine.enabled', 'gate'), ('/etc/default/limine', 'limine'),
-                           ('/etc/snapper/configs/root', 'snapper')):
-            self.assertIn(path, script)
-            script = script.replace(path, str(self.base / fake))
-        (self.base / 'snapper').touch()
-        only = self.base / 'only'
-        only.mkdir()
-        # Both fail. PATH holds nothing else, so a real limine-snapper-sync is never found.
-        for path in (self.base / 'previous-kernel', only / 'limine-snapper-sync'):
-            path.write_text(f'#!/bin/bash\necho "${{0##*/}} $*" >>"{log}"\nexit 1\n')
+    def sync(self, status=0, chroot=1):
+        """The install script's second step, with the tools it calls written down."""
+        log = self.base / 'log'
+        log.write_text('')
+        for name, body in (('limine-snapper-sync', f'exit {status}'),
+                           ('cmdline', f'echo EXCLUDE_SNAPSHOT_ENTRIES=x >>"{self.base / "limine"}"'),
+                           ('systemd-detect-virt', f'exit {chroot}')):
+            path = self.base / 'bin' / name
+            path.write_text(f'#!/bin/bash\n[[ $0 == *virt ]] || echo "${{0##*/}} $*" >>"{log}"\n{body}\n')
             path.chmod(0o755)
+        self.run_script('sync')
+        return [line.strip() for line in log.read_text().splitlines()]
 
-        def upgrade():
-            log.write_text('')
-            subprocess.run([shutil.which('bash'), '-ec', script + '\npost_upgrade 2-1 1-1\n'],
-                           env={'PATH': str(only)}, check=True)
-            return log.read_text().splitlines()
-        self.assertEqual(upgrade(), ['previous-kernel late', 'limine-snapper-sync '])
-        for missing in (self.base / 'gate', self.base / 'limine', self.base / 'snapper',
-                        only / 'limine-snapper-sync'):
-            with self.subTest(missing=missing.name):
-                missing.rename(self.base / 'away')
-                self.assertEqual(upgrade(), ['previous-kernel late'])
-                (self.base / 'away').rename(missing)
+    def test_the_install_script_never_fails(self):
+        text = INSTALL.read_text()
+        path = '/usr/lib/omarchy-aurora/previous-kernel'
+        self.assertIn(path, text)
+        fake, log = self.base / 'previous-kernel', self.base / 'log'
+        fake.write_text(f'#!/bin/bash\necho "$*" >>"{log}"\nexit 1\n')
+        fake.chmod(0o755)
+        subprocess.run(['bash', '-ec', text.replace(path, str(fake)) + '\npost_upgrade 2-1 1-1\n'], check=True)
+        self.assertEqual(log.read_text().split(), ['late', 'sync'])
+
+    def test_only_the_update_that_brings_the_exclusion_syncs_the_snapshots(self):
+        (self.base / 'snapper').touch()
+        self.assertEqual(self.sync(), ['cmdline', 'limine-snapper-sync'])
+        self.assertEqual(self.sync(), [])
+        # An owner's own list, too.
+        (self.base / 'limine').write_text(' EXCLUDE_SNAPSHOT_ENTRIES = ""\n')
+        self.assertEqual(self.sync(), [])
+
+    def test_a_snapshot_tool_that_fails_does_not_stop_the_update(self):
+        (self.base / 'snapper').touch()
+        self.assertEqual(self.sync(status=1), ['cmdline', 'limine-snapper-sync'])
+
+    def test_the_snapshots_are_not_synced_without_snapper_limine_or_in_a_chroot(self):
+        self.assertEqual(self.sync(), [])
+        (self.base / 'snapper').touch()
+        self.assertEqual(self.sync(chroot=0), [])
+        (self.base / 'gate').unlink()
+        self.assertEqual(self.sync(), [])
+
+    def test_the_snapshots_are_not_synced_if_the_new_kernel_needs_the_room(self):
+        (self.base / 'snapper').touch()
+        size = self.uki.stat().st_size
+        self.free(size + size + size // 4 + MARGIN)
+        self.assertEqual(self.sync(), [])
+        self.free(size + size + size // 4 + MARGIN + 1)
+        self.assertEqual(self.sync(), ['cmdline', 'limine-snapper-sync'])
+
+    def test_the_kept_entry_makes_room_for_the_snapshots_one(self):
+        (self.base / 'snapper').touch()
+        self.update()
+        self.free(0)
+        # Not while the running kernel is not set aside to take its place.
+        self.sync()
+        self.assertTrue(self.previous.exists())
+        df = self.base / 'bin/df'
+        df.write_text(f'#!/bin/bash\n[[ -e "{self.previous}" ]] && set 0 || set {10 ** 9}\nprintf "head\\n%s\\n" "$1"\n')
+        self.kept.mkdir()
+        (self.kept / 'release').write_text(OLD)
+        self.assertEqual(self.sync()[-2:], ['cmdline', 'limine-snapper-sync'])
+        self.assertFalse(self.previous.exists())
 
     def test_nothing_is_unlisted_when_pacman_names_no_owner(self):
         self.install(NEW)
@@ -358,13 +397,33 @@ class PreviousKernel(unittest.TestCase):
         third = '7.2.0-1-1-ARCH'
         shutil.rmtree(self.modules)
         self.install(third)
-        self.started('/root/.snapshots/3/snapshot')
-        self.run_script('cleanup', third, pacman='true')
-        self.assertTrue(self.previous.exists())
+        cmdline = self.base / 'cmdline'
+        for text in ('rootflags=subvol=/root/.snapshots/3/snapshot', 'rootflags=subvol=.snapshots/3/snapshot,ro',
+                     'rootflags=compress=zstd,subvol=root/.snapshots/3/snapshot', 'rootflags=subvolid=300', None):
+            with self.subTest(text=text):
+                cmdline.write_text(f'root=UUID=x rw {text} quiet\n') if text else cmdline.unlink()
+                self.run_script('cleanup', third, pacman='true')
+                self.assertTrue(self.previous.exists())
         self.started('root')
         self.run_script('cleanup', third, pacman='true')
         self.assertFalse(self.previous.exists())
         self.assertEqual(self.entries(), ['//linux-aurora'])
+
+    def test_cleanup_reads_the_kept_kernel_from_its_file(self):
+        # Going back to a snapshot entry with both kernels can list the name twice.
+        self.update()
+        text = self.menu.read_text()
+        gone = '  //linux-aurora-previous\n  comment: Previous kernel: 7.2.0-1-1-ARCH\n'
+        self.menu.write_text(text.replace('  //linux-aurora-previous\n', gone + '  //linux-aurora-previous\n', 1))
+        self.run_script('cleanup', NEW, pacman='true')
+        self.assertTrue(self.previous.exists())
+        # The other way round: the first line's kernel is there, the file's is not.
+        self.menu.write_text(text.replace(OLD, NEW))
+        shutil.rmtree(self.modules / OLD)
+        self.run_script('cleanup', OLD, pacman='true')
+        self.assertTrue(self.previous.exists())
+        self.run_script('cleanup', NEW, pacman='true')
+        self.assertFalse(self.previous.exists())
 
     def test_the_switch_turns_it_off_and_forgets(self):
         self.update()
